@@ -111,18 +111,30 @@ public class ProfitCalcService {
         double weightKg = d(f.getWeightKg());                 // 含包装实重
         double weightLb = weightKg * KG_TO_LB;
 
-        /* 3. 头程运费：按配送方式分叉（与 product 表口径一致）
-           AMAZON_SEND：单件 = 当前产品配送总费用($) × 汇率 ÷ 当前产品件数；件数缺失按 0 处理。
-           费用与件数都从「整票」改成「当前产品」，分子分母同步缩小，所以公式本身不用改
-           SELF_CARRIER（含空值，历史口径）：MAX(实重, 抛重) × 单价 */
+        /* 3. 头程费用（单件产品）与头程总费用（单个订单）
+           2026-11-22 口径重构：页面两种配送方式统一只填「头程费用(单件产品)」，
+           这个值直接就是单件头程，不再由重量 / 单价 / 件数二次推算。
+           ⚠️ 保留原来的分叉算法作为兜底：firstLegUnitCostCny 为 null 时说明是
+              历史方案或 Java 侧旧调用，仍按老口径算，保证老数据可原样复算。
+           2026-11-23 用户确认的口径修正：单件值只是「来源」，真正代入产品总成本
+           与前期垫资成本的是「整单头程 = 商品数量 × 单件头程」；
+           下面第 8 步的公式本身一字未改，只把代入量从 firstLeg 换成 firstLegOrder。
+           ⚠️ 数量缺省按 1 件（页面默认值）：历史方案没有这一列时整单 = 单件，
+              回归基准 95.13 / 31.72 零漂移；显式填 0 才按 0 件算。 */
         boolean amazonSend = "AMAZON_SEND".equalsIgnoreCase(f.getShippingMethod());
         double firstLeg;
-        if (amazonSend) {
+        if (f.getFirstLegUnitCostCny() != null) {
+            firstLeg = f.getFirstLegUnitCostCny().doubleValue();
+        } else if (amazonSend) {
+            // 旧口径：当前产品配送总费用($) × 汇率 ÷ 当前产品件数；件数缺失按 0
             int units = f.getTotalUnits() == null ? 0 : f.getTotalUnits();
             firstLeg = units > 0 ? d(f.getShippingTotalFeeUsd()) * rate / units : 0;
         } else {
+            // 旧口径（含配送方式为空的历史数据）：MAX(实重, 抛重) × 单价
             firstLeg = Math.max(weightKg, volWeightKg) * d(f.getFirstLegPrice());
         }
+        int orderQuantity = f.getOrderQuantity() == null ? 1 : f.getOrderQuantity();
+        double firstLegOrder = orderQuantity * firstLeg;
 
         /* 4. 尺寸分段（判定用实重）+ 计费重（体积重 lb 参与取大） */
         String tierCode = sizeTierService.resolve(bd(lCm), bd(wCm), bd(hCm), bd(weightKg * 1000));
@@ -157,11 +169,14 @@ public class ProfitCalcService {
         double revenue = price * rate;
         // ((广告费率 + VAT费率 + 其他杂费费率) * 售价($) + 佣金费用 + 尾程配送费(含燃油) + 合仓费
         // + 入库配置费 + 仓储管理费) * 汇率 + 产品成本 + 平均退货费 + 头程物流 = 产品总成本(￥)
+        // ⚠️ 头程物流代入的是「单个订单头程总费用」(数量 × 单件)，不是单件值：
+        //    单件输入只是新来源，用户 2026-11-23 明确指出最终参与成本计算的是整单值。
+        //    数量默认 1 时两者相等，所以历史方案与回归基准不受影响。
         double totalCost = ((pct(f.getAdRate()) + pct(f.getVatRate()) + pct(f.getMiscRate())) * price
                 + commission.amount + fba.fee + storage + inbound + monthly) * rate
-                + purchase + retCost + firstLeg;
-        // 前期垫资成本(￥) = 产品总成本 + 头程运费 + 类目佣金
-        double advance = purchase + firstLeg + commission.amount * rate;
+                + purchase + retCost + firstLegOrder;
+        // 前期垫资成本(￥) = 产品成本 + 整单头程 + 类目佣金（与总成本保持同一头程口径）
+        double advance = purchase + firstLegOrder + commission.amount * rate;
         // FBA总费用
         double fbaTotal = (fba.fee + storage + retFee + inbound + monthly) * rate + retCost;
         // 总利润
@@ -185,6 +200,7 @@ public class ProfitCalcService {
         r.setBillWeightLb(bd(billLb));
         r.setBillWeightBasis(billBasis);
         r.setFirstLegCostCny(bd(firstLeg));
+        r.setFirstLegOrderCostCny(bd(firstLegOrder));
         r.setSizeTierKey(tierCode);
         r.setSizeTierLabel(tier == null ? null : tier.getTierName());
         r.setPriceBand(fba.band());
@@ -275,8 +291,11 @@ public class ProfitCalcService {
         // 配送方式：决定头程算法；历史空值归一成 SELF_CARRIER，前端下拉能直接回显
         f.setShippingMethod(p.getShippingMethod() == null ? "SELF_CARRIER" : p.getShippingMethod());
         f.setFirstLegMethodCode(p.getFirstLegMethodCode());
-        // SEND 费用两项：当前产品的配送费 $ + 当前产品的件数，页面只读展示并参与单件头程计算
+        // 配送费用的原始三项都带出：$ 总费用（SEND）、￥ 总费用（自选）、当前产品件数。
+        // 后端用它们算好单件头程；前端在后端还是旧进程（返回的 DTO 没有单件字段）时
+        // 也能靠这三项本地复算，所以两列币种都要给，缺一列对应配送方式就会算成 0。
         f.setShippingTotalFeeUsd(p.getShippingTotalFeeUsd());
+        f.setShippingTotalFeeCny(p.getShippingTotalFeeCny());
         f.setTotalUnits(p.getTotalUnits());
 
         // 退货阈值类目：产品档案挂的就是这套字典，带出名称（下拉显示用）
@@ -307,6 +326,29 @@ public class ProfitCalcService {
 
         // 汇率：最新一条，取不到给默认
         f.setExchangeRate(dict.latestUsdCnyRate());
+
+        /* 2026-11-22 新增：头程费用(单件产品) = 当前产品总运费 ÷ 商品总数量。
+           product 表里两种配送方式的总费用是两列、币种也不同，按模式二选一：
+             AMAZON_SEND  → shipping_total_fee_usd（$），必须先按本次汇率折成 ￥，
+                             否则单件头程会以美元数值进人民币口径的总成本，差 6~7 倍；
+             SELF_CARRIER → shipping_total_fee_cny（￥），直接除即可。
+           ⚠️ 两项缺任一项（含件数为 0 / 负数）一律填 0：不抛除零、不让页面出 NaN，
+              对应需求「产品信息中未填这两项或其中一项未填则填充为 0」。
+              历史产品 shipping_method 为空按 SELF_CARRIER 处理，与 calculate() 兜底一致。 */
+        BigDecimal unitCost = BigDecimal.ZERO;
+        boolean productIsSend = "AMAZON_SEND".equalsIgnoreCase(p.getShippingMethod());
+        BigDecimal productTotalFee = productIsSend
+                ? p.getShippingTotalFeeUsd() : p.getShippingTotalFeeCny();
+        Integer productUnits = p.getTotalUnits();
+        if (productTotalFee != null && productUnits != null && productUnits > 0) {
+            BigDecimal perUnit = productTotalFee.divide(
+                    BigDecimal.valueOf(productUnits), 6, RoundingMode.HALF_UP);
+            unitCost = productIsSend ? perUnit.multiply(nz(f.getExchangeRate())) : perUnit;
+            unitCost = unitCost.setScale(4, RoundingMode.HALF_UP);
+        }
+        f.setFirstLegUnitCostCny(unitCost);
+        // 「商品数量」是本次测算的订单件数，不是产品固有属性，prefill 不带出；
+        // 由页面输入框自己维护（默认 1 件），切产品时保留用户刚填的数量。
 
         // 上次测算的手填费用带回，避免重复录入；没测算过则留空
         ProductFbaFee existing = fbaFeeMapper.selectOne(

@@ -1,5 +1,6 @@
 package com.cyxy.model.entity;
 
+import com.baomidou.mybatisplus.annotation.TableField;
 import com.baomidou.mybatisplus.annotation.TableName;
 import lombok.Data;
 import lombok.EqualsAndHashCode;
@@ -68,8 +69,20 @@ public class ProfitCalcResult extends BaseEntity {
     /** 计费依据：actual 按实重 / dimensional 按体积重 */
     private String billWeightBasis;
 
-    /** 头程运费 ￥ */
+    /** 头程运费 ￥（单件，参与总成本） */
     private BigDecimal firstLegCostCny;
+
+    /**
+     * 头程费用（单个订单）￥ = 商品数量 × 头程运费(单件)，仅用于页面展示。
+     *
+     * ⚠️ 刻意标 exist = false、不加数据库列：本次是本地重构、线上库结构不能动，
+     *    加列会让未发版的服务在 INSERT 时带未知列直接报错。等确定要发版、
+     *    并且需要历史方案追溯「当时填了几件」时，再统一补 profit_calc_result
+     *    与 profit_plan 的列 + 迁移 SQL，一次性切换。总成本 / 利润这些真正要
+     *    留痕的结果仍然落在既有列里，历史结果不会因此失真。
+     */
+    @TableField(exist = false)
+    private BigDecimal firstLegOrderCostCny;
 
     /** 尺寸分段：small / large / oversize */
     private String sizeTierKey;

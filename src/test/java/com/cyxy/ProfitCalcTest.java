@@ -18,6 +18,7 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -127,6 +128,75 @@ class ProfitCalcTest {
 
         f.setTotalUnits(0);
         assertEquals(0, profitCalcService.calculate(f).getFirstLegCostCny().compareTo(BigDecimal.ZERO));
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* 2026-11-22 头程口径重构：单件输入 + 整单展示                          */
+    /* ------------------------------------------------------------------ */
+
+    @Test
+    @DisplayName("新口径：单件头程直接取「头程费用(单件产品)」，不再按重量×单价推算")
+    void firstLegUnitCostInput() {
+        ProfitCalcResultHolder base = calc(baseForm());     // 老口径 10.12
+
+        ProfitCalcFormDTO f = baseForm();
+        f.setFirstLegUnitCostCny(new BigDecimal("20"));
+        f.setOrderQuantity(3);
+        ProfitCalcResultHolder r = calc(f);
+
+        assertEquals(20, r.result.getFirstLegCostCny().doubleValue(), 0.0001, "单件头程 = 输入值");
+        assertEquals(60, r.result.getFirstLegOrderCostCny().doubleValue(), 0.0001, "整单 = 3 × 20");
+        // 2026-11-23 口径修正：进总成本的是「整单」60，不是单件 20。
+        // 老基准里进成本的是 10.12，所以差额是 (60 - 10.12) 而不是 (20 - 10.12)。
+        assertEquals(base.result.getTotalCostCny().doubleValue() + (60 - 10.12),
+                r.result.getTotalCostCny().doubleValue(), 0.001, "总成本按整单头程平移，公式本身未改");
+        assertEquals(base.result.getProfitCny().doubleValue() - (60 - 10.12),
+                r.result.getProfitCny().doubleValue(), 0.001, "利润相应减少");
+        assertEquals(base.result.getAdvanceCostCny().doubleValue() + (60 - 10.12),
+                r.result.getAdvanceCostCny().doubleValue(), 0.001, "垫资成本同样用整单口径");
+    }
+
+    @Test
+    @DisplayName("新口径：单件头程填 0 时整单也是 0；商品数量缺省按 1 件")
+    void firstLegUnitCostZeroAndNoQuantity() {
+        ProfitCalcFormDTO f = baseForm();
+        f.setFirstLegUnitCostCny(BigDecimal.ZERO);
+        f.setOrderQuantity(5);
+        var r1 = profitCalcService.calculate(f);
+        assertEquals(0, r1.getFirstLegCostCny().compareTo(BigDecimal.ZERO));
+        assertEquals(0, r1.getFirstLegOrderCostCny().compareTo(BigDecimal.ZERO));
+
+        // 没填数量 = 页面默认的 1 件，不是 0 件；否则历史方案一升级头程会凭空消失
+        f.setFirstLegUnitCostCny(new BigDecimal("12.5"));
+        f.setOrderQuantity(null);
+        assertEquals(12.5, profitCalcService.calculate(f).getFirstLegOrderCostCny()
+                .doubleValue(), 0.0001, "数量缺省 → 整单按 1 件算");
+    }
+
+    @Test
+    @DisplayName("口径修正：数量缺省按 1 件时，历史基准总成本/利润零漂移")
+    void firstLegOrderDefaultQuantityKeepsBaseline() {
+        ProfitCalcResultHolder base = calc(baseForm());     // firstLegUnitCostCny 为 null → 老算法 10.12
+        ProfitCalcFormDTO f = baseForm();
+        f.setFirstLegUnitCostCny(new BigDecimal("10.12")); // 新来源给同样的单件值
+        ProfitCalcResultHolder r = calc(f);
+
+        assertEquals(0, base.result.getTotalCostCny().compareTo(r.result.getTotalCostCny()),
+                "总成本与老口径完全一致");
+        assertEquals(0, base.result.getProfitCny().compareTo(r.result.getProfitCny()),
+                "利润与老口径完全一致");
+        assertEquals(0, base.result.getAdvanceCostCny().compareTo(r.result.getAdvanceCostCny()),
+                "垫资成本与老口径完全一致");
+    }
+
+    @Test
+    @DisplayName("老口径兜底：不传单件头程时仍按原分叉算法，回归基准不漂移")
+    void firstLegLegacyFallback() {
+        ProfitCalcFormDTO f = baseForm();
+        f.setShippingMethod("AMAZON_SEND");
+        f.setShippingTotalFeeUsd(new BigDecimal("133.60"));
+        f.setTotalUnits(20);
+        assertEquals(44.6224, profitCalcService.calculate(f).getFirstLegCostCny().doubleValue(), 0.0001);
     }
 
     @Test
@@ -359,6 +429,61 @@ class ProfitCalcTest {
         assertEquals("SEA", f.getFirstLegMethodCode(), "头程方式带出");
         assertTrue(f.getFirstLegPrice().compareTo(new BigDecimal("9.9")) == 0, "产品自带单价优先");
         assertEquals(5000, f.getVolumeDivisor(), "材积比仍由头程方式带出");
+    }
+
+    @Test
+    @DisplayName("prefill：头程费用(单件产品) = 当前产品总运费 ÷ 商品总数量（SEND 美元按汇率折人民币）")
+    void prefillFirstLegUnitCost() {
+        Product p = insertProduct();
+        p.setShippingMethod("AMAZON_SEND");
+        p.setShippingTotalFeeUsd(new BigDecimal("133.60"));
+        p.setTotalUnits(20);
+        productMapper.updateById(p);
+
+        ProfitCalcFormDTO f = profitCalcService.prefill(p.getId());
+        SysConfig cfg = sysConfigMapper.selectById("DEFAULT_EXCHANGE_RATE");
+        BigDecimal expected = new BigDecimal("133.60")
+                .divide(new BigDecimal("20"), 6, RoundingMode.HALF_UP)
+                .multiply(new BigDecimal(cfg.getConfigValue()))
+                .setScale(4, RoundingMode.HALF_UP);
+        assertEquals(0, expected.compareTo(f.getFirstLegUnitCostCny()),
+                "SEND：($总费用 ÷ 件数) × 当前汇率，单位统一成 ￥");
+        // 原始三项必须一起带回：前端在后端仍是旧进程时靠它们本地复算单件头程
+        assertEquals(0, new BigDecimal("133.60").compareTo(f.getShippingTotalFeeUsd()), "带回 $ 总费用");
+        assertEquals(20, f.getTotalUnits(), "带回件数");
+
+        Product p2 = insertProduct();
+        p2.setShippingMethod("SELF_CARRIER");
+        p2.setShippingTotalFeeCny(new BigDecimal("100"));
+        p2.setTotalUnits(4);
+        productMapper.updateById(p2);
+        ProfitCalcFormDTO f2 = profitCalcService.prefill(p2.getId());
+        assertEquals(0, new BigDecimal("25.0000").compareTo(f2.getFirstLegUnitCostCny()),
+                "自选承运人：￥总费用直接除，不乘汇率");
+        assertEquals(0, new BigDecimal("100").compareTo(f2.getShippingTotalFeeCny()),
+                "自选承运人必须带回 ￥ 总费用，否则旧进程下前端兜底会算成 0");
+    }
+
+    @Test
+    @DisplayName("prefill：总运费 / 件数 缺任一项，单件头程总费用填 0")
+    void prefillFirstLegUnitCostMissing() {
+        Product p = insertProduct();
+        p.setShippingMethod("AMAZON_SEND");
+        p.setShippingTotalFeeUsd(new BigDecimal("133.60"));
+        p.setTotalUnits(null);
+        productMapper.updateById(p);
+        assertEquals(0, BigDecimal.ZERO.compareTo(
+                        profitCalcService.prefill(p.getId()).getFirstLegUnitCostCny()),
+                "缺件数 → 0，不抛除零");
+
+        Product p2 = insertProduct();
+        p2.setShippingMethod("SELF_CARRIER");
+        p2.setShippingTotalFeeCny(null);
+        p2.setTotalUnits(10);
+        productMapper.updateById(p2);
+        assertEquals(0, BigDecimal.ZERO.compareTo(
+                        profitCalcService.prefill(p2.getId()).getFirstLegUnitCostCny()),
+                "缺总运费 → 0");
     }
 
     @Test
