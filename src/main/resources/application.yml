@@ -84,3 +84,11 @@ cyxy:
   cos:
     region: ap-shanghai
     bucket-name: cyxy-product-1317558205
+
+  # 网易 163 邮箱 IMAP 同步配置（2026-12-05）：
+  # ⚠️ 键必须 kebab-case，与 @Value 精确匹配；encrypt-key 放 application-local.yml，严禁提交真实密钥。
+  mail:
+    scheduler-enabled: true
+    connect-timeout-ms: 10000
+    read-timeout-ms: 20000
+    encrypt-key: ${MAIL_ENCRYPT_KEY:}

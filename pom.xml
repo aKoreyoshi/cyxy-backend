@@ -98,6 +98,17 @@
             <version>${cos.version}</version>
         </dependency>
 
+        <!-- 网易 163 IMAP 收件：直接引 Jakarta Mail API + Eclipse Angus 实现（版本由 Spring Boot BOM 管理），
+             不引 spring-boot-starter-mail，避免自动装配用不到的 SMTP JavaMailSender -->
+        <dependency>
+            <groupId>jakarta.mail</groupId>
+            <artifactId>jakarta.mail-api</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.eclipse.angus</groupId>
+            <artifactId>angus-mail</artifactId>
+        </dependency>
+
         <!-- 单测：回归比对 calc.js 的 ￥31.72 / 25.0071% -->
         <dependency>
             <groupId>org.springframework.boot</groupId>
