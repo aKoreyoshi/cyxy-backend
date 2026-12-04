@@ -190,10 +190,10 @@ class RbacPermissionTest {
         assertFalse(tree.isEmpty());
         assertEquals("首页", tree.get(0).title(), "首页必须排第一，否则路由守卫默认跳错页面");
         // 一级菜单顺序由 sort_no 决定，改动会直接影响侧边栏和登录默认页，
-        // 所以在这里锁死，避免以后整理菜单时手滑改乱却没人发现。
-        assertEquals(List.of("首页", "系统管理", "产品管理", "运营工具", "参数列表"),
+        // 2026-12-05 v1.4.0 新增「消息中心」(sort_no=45) 排在「运营工具」与「参数列表」之间。
+        assertEquals(List.of("首页", "系统管理", "产品管理", "运营工具", "消息中心", "参数列表"),
                 tree.stream().map(MenuTreeNodeVO::title).toList(),
-                "一级菜单顺序应符合 2026-11-05_menu_reorder.sql 的约定");
+                "一级菜单顺序应符合 v1.4.0 菜单树约定");
 
         List<MenuTreeNodeVO> flat = flatten(tree);
         assertTrue(flat.stream().anyMatch(n -> "/product/detail".equals(n.url())),
